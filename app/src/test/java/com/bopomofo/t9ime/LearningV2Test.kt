@@ -155,4 +155,22 @@ class LearningV2Test {
         assertTrue(um.boostNat("行", "ㄏㄤˊ") > um.boostNat("行", "ㄒㄧㄥˊ"))
         assertEquals(3, um.getUsageCount("行"))
     }
+
+    @Test
+    fun boostCapRelaxesOnlyWithRepeatedEvidence() {
+        assertEquals(UserDictionaryManager.MAX_BOOST_NAT, UserDictionaryManager.capForCount(0), 1e-9)
+        assertEquals(UserDictionaryManager.MAX_BOOST_NAT, UserDictionaryManager.capForCount(UserDictionaryManager.EVIDENCE_PICKS - 1), 1e-9)
+        assertTrue(UserDictionaryManager.capForCount(UserDictionaryManager.EVIDENCE_PICKS) > UserDictionaryManager.MAX_BOOST_NAT)
+        assertEquals(UserDictionaryManager.MAX_BOOST_HARD, UserDictionaryManager.capForCount(100), 1e-9)
+        // 少數幾次（誤點）即使一次補很多分，也不會超過原本的上限
+        val m = UserDictionaryManager.getInstance(null); m.clearDictionary()
+        repeat(3) { m.recordUsage("測試詞甲", "ㄘㄜˋ", 5000.0) }
+        assertTrue(m.boostNat("測試詞甲", "ㄘㄜˋ") <= UserDictionaryManager.MAX_BOOST_NAT + 1e-9)
+        // 累積足夠次數後，才能超過原上限（蓋過「權重 1 對 7000」的詞庫缺口），但不超過絕對上限
+        repeat(12) { m.recordUsage("測試詞乙", "ㄘㄜˋ", 5000.0) }
+        val u = m.boostNat("測試詞乙", "ㄘㄜˋ")
+        assertTrue("累積 12 次後應超過 ${UserDictionaryManager.MAX_BOOST_NAT}：$u", u > UserDictionaryManager.MAX_BOOST_NAT)
+        assertTrue(u <= UserDictionaryManager.MAX_BOOST_HARD + 1e-9)
+        m.clearDictionary()
+    }
 }

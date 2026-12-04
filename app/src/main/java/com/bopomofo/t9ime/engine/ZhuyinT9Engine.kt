@@ -1861,13 +1861,25 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
         if (weight <= 0) return 1.0
         val rivals = skipped.filter { it.word != word && it.word.length == word.length }
         if (rivals.isEmpty()) return 1.0
-        val lc = rivals.maxOf { Math.log(maxOf(1, it.weight).toDouble()) + userDict.boostNat(it.word, it.zhuyin) }
+        // 不能直接用候選上的 weight：那是排序用的綜合分數（含 2000 萬的聲調吻合加成、上下文與個人加分），
+        // 拿來算差距會看不出「姐 1 vs 姊 7313」這種差距，學習只剩每次 +1。這裡改查詞庫原始權重。
+        val own = rawWeight(word, zhuyin)
+        if (own <= 0) return 1.0
+        val lc = rivals.maxOf { Math.log(maxOf(1, rawWeight(it.word, it.zhuyin)).toDouble()) + userDict.boostNat(it.word, it.zhuyin) }
         val ux = userDict.boostNat(word, zhuyin)
-        val gap = lc - (Math.log(weight.toDouble()) + ux)
+        val gap = lc - (Math.log(own.toDouble()) + ux)
         if (gap <= 0.0) return 1.0
         val du = (0.5 * gap + 0.4).coerceIn(0.69, 3.5)
-        val target = minOf(UserDictionaryManager.MAX_BOOST_NAT, ux + du)
+        val target = minOf(userDict.capAfterNextPick(word, zhuyin), ux + du)
         return maxOf(1.0, userDict.amountToReach(word, zhuyin, target))
+    }
+
+    /** 詞庫裡這個（詞, 讀音）的原始權重；找不到回 0。 */
+    private fun rawWeight(word: String, zy: String): Int {
+        val list = fullZhuyinWordMap[zy.filter { it !in "ˇˋˊ˙ˉ " }] ?: return 0
+        val flat = zy.filter { it != ' ' }
+        val e = list.firstOrNull { it.word == word && it.zhuyin.filter { c -> c != ' ' } == flat } ?: list.firstOrNull { it.word == word }
+        return e?.weight ?: 0
     }
 
     /**

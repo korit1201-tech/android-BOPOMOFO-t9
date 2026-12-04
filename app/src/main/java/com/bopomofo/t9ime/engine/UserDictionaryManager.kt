@@ -34,7 +34,7 @@ data class UserWordEntry(
  *
  * 學習什麼（見 ZhuyinT9Engine.learnWord / acceptWord / learnPick）：
  * - 偏離預設的明確選擇才加正向分數；接受預設只維持新鮮；被跳過的前幾名加負向分數。
- * - 排序加分 u = ln(1+P) − 0.7·ln(1+N)，限制在 [[MIN_BOOST_NAT], [MAX_BOOST_NAT]]，以「倍率」乘進詞庫權重，
+ * - 排序加分 u = ln(1+P) − 0.7·ln(1+N)，限制在 [[MIN_BOOST_NAT], [capForCount]]（預設 [MAX_BOOST_NAT]，明確選用累積 [EVIDENCE_PICKS] 次後逐步放寬到 [MAX_BOOST_HARD]），以「倍率」乘進詞庫權重，
  *   所以學習能翻轉接近的候選，但永遠蓋不過詞庫與上下文給出的大差距。
  * - P 半衰期 [HALF_LIFE_POS_DAYS] 天、N 半衰期 [HALF_LIFE_NEG_DAYS] 天，久沒用的自然讓位。
  * 100% 離線：所有紀錄只存在手機端。
@@ -69,6 +69,15 @@ class UserDictionaryManager private constructor(private val context: Context?) {
          * 實際加多少由「縮小與被跳過者的差距」決定（見 ZhuyinT9Engine.learnPick），不是每次固定加一格。
          */
         const val MAX_BOOST_NAT = 6.5
+
+        /** 累積明確選用達這個次數後，加分上限才隨證據放寬（偶然誤點幾次不會讓排序亂掉） */
+        const val EVIDENCE_PICKS = 6
+        /** 放寬後的絕對上限（約 2 萬倍）：夠蓋過詞庫裡「權重 1 對 7000」這種資料缺口 */
+        const val MAX_BOOST_HARD = 10.0
+
+        /** 這個詞已被明確選用 [count] 次時，個人加分（自然對數）的上限。 */
+        fun capForCount(count: Int): Double =
+            if (count < EVIDENCE_PICKS) MAX_BOOST_NAT else minOf(MAX_BOOST_HARD, MAX_BOOST_NAT + 0.5 * (count - EVIDENCE_PICKS + 1))
         /** 負向最多讓候選降到 e^-1 約 0.37 倍，功能詞不會被永久打壓 */
         const val MIN_BOOST_NAT = -1.0
         const val NEG_WEIGHT = 0.7
@@ -142,7 +151,7 @@ class UserDictionaryManager private constructor(private val context: Context?) {
 
     private fun computeU(e: UserWordEntry): Double {
         val u = Math.log1p(posNow(e)) - NEG_WEIGHT * Math.log1p(negNow(e))
-        return u.coerceIn(MIN_BOOST_NAT, MAX_BOOST_NAT)
+        return u.coerceIn(MIN_BOOST_NAT, capForCount(e.count))
     }
 
     /** 在更新前把兩種分數結算到現在，之後 t0 = 現在 */
@@ -202,6 +211,11 @@ class UserDictionaryManager private constructor(private val context: Context?) {
         }
         scheduleSave()
         return amount
+    }
+
+    /** 這次選用記下去之後，這個（詞, 讀音）的個人加分上限（依累積選用次數放寬）。 */
+    fun capAfterNextPick(word: String, zhuyin: String?): Double {
+        synchronized(memoryDict) { return capForCount((lookupLocked(word, zhuyin)?.count ?: 0) + 1) }
     }
 
     /** 要讓這個（詞, 讀音）的個人加分達到 [uTarget]，還需要補多少正向分數（已考慮目前的負向）。 */
