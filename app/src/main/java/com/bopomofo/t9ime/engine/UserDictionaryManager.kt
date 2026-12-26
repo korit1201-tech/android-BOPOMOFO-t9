@@ -70,6 +70,10 @@ class UserDictionaryManager private constructor(private val context: Context?) {
          */
         const val MAX_BOOST_NAT = 6.5
 
+        /** 個人加分後的權重天花板（約為詞庫中常用詞的量級）與高頻字的最大倍率 */
+        const val BOOST_WEIGHT_CEILING = 30000.0
+        const val MAX_RATIO_OVER_RAW = 4.5
+
         /** 累積明確選用達這個次數後，加分上限才隨證據放寬（偶然誤點幾次不會讓排序亂掉） */
         const val EVIDENCE_PICKS = 6
         /** 放寬後的絕對上限（約 2 萬倍）：夠蓋過詞庫裡「權重 1 對 7000」這種資料缺口 */
@@ -179,9 +183,21 @@ class UserDictionaryManager private constructor(private val context: Context?) {
         }
     }
 
+    /**
+     * 套上天花板後的個人加分（自然對數）：加分後的權重不超過 max(原權重 × [MAX_RATIO_OVER_RAW], [BOOST_WEIGHT_CEILING])。
+     * 權重被低估的詞（手機、姐）能追到一般常用詞的水準；本來就高頻的字（好、號、一）不會被同音字之間的互相加分推到
+     * 比任何詞組都高，否則「一再有」之類的組合會排在「研究」前面。
+     */
+    fun boostNatFor(weight: Int, word: String, expectedZhuyin: String? = null): Double {
+        val u = boostNat(word, expectedZhuyin)
+        if (u <= 0.0 || weight <= 0) return u
+        val ceiling = maxOf(weight * MAX_RATIO_OVER_RAW, BOOST_WEIGHT_CEILING)
+        return minOf(u, Math.log(ceiling / weight))
+    }
+
     /** 把個人加分乘進詞庫權重（乘法：加分是倍率，不是固定常數）。 */
     fun applyBoost(weight: Int, word: String, expectedZhuyin: String? = null): Int {
-        val u = boostNat(word, expectedZhuyin)
+        val u = boostNatFor(weight, word, expectedZhuyin)
         if (u == 0.0) return weight
         val scaled = weight.toDouble() * Math.exp(u)
         return if (scaled >= Int.MAX_VALUE.toDouble()) Int.MAX_VALUE else scaled.toInt()

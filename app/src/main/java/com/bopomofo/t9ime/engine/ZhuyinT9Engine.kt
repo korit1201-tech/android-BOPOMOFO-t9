@@ -1005,7 +1005,7 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
      * 3. 音節延續保護 (Syllable Continuity)：若候選詞繼承了前一擊的首字音節，給予 1.3x 延續加成。
      */
     private fun getEffectiveWeight(entry: DictEntry, inputKeyCount: Int, isExact: Boolean, prevTopWord: String? = null): Double {
-        val userNat = userDict.boostNat(entry.word)
+        val userNat = userDict.boostNatFor(minOf(entry.weight, T9_DP_WEIGHT_CAP), entry.word)
         val bigramNat = getBigramBonus(currentContextWord, entry.word) * bigramScaleT9Weight
         // 舊公式 1 + min(b, 2500)/800，b = 80(e^n - 1)；上限 n = 3.4 對應舊的 b ≈ 2400
         val bigramBonus = if (bigramNat > 0) 1.0 + (Math.exp(minOf(bigramNat, 3.4)) - 1.0) / 10.0 else 1.0
@@ -1865,12 +1865,15 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
         // 拿來算差距會看不出「姐 1 vs 姊 7313」這種差距，學習只剩每次 +1。這裡改查詞庫原始權重。
         val own = rawWeight(word, zhuyin)
         if (own <= 0) return 1.0
-        val lc = rivals.maxOf { Math.log(maxOf(1, rawWeight(it.word, it.zhuyin)).toDouble()) + userDict.boostNat(it.word, it.zhuyin) }
-        val ux = userDict.boostNat(word, zhuyin)
+        val lc = rivals.maxOf { Math.log(maxOf(1, rawWeight(it.word, it.zhuyin)).toDouble()) + userDict.boostNatFor(rawWeight(it.word, it.zhuyin), it.word, it.zhuyin) }
+        val ux = userDict.boostNatFor(own, word, zhuyin)
         val gap = lc - (Math.log(own.toDouble()) + ux)
         if (gap <= 0.0) return 1.0
         val du = (0.5 * gap + 0.4).coerceIn(0.69, 3.5)
-        val target = minOf(userDict.capAfterNextPick(word, zhuyin), ux + du)
+        // 個人加分有天花板（見 boostNatFor）：到頂了就不再往上補，否則同音字會互相把對方的差距越補越大
+        val maxU = Math.log(maxOf(own * UserDictionaryManager.MAX_RATIO_OVER_RAW, UserDictionaryManager.BOOST_WEIGHT_CEILING) / own)
+        val target = minOf(userDict.capAfterNextPick(word, zhuyin), ux + du, maxU)
+        if (target <= ux) return 1.0
         return maxOf(1.0, userDict.amountToReach(word, zhuyin, target))
     }
 

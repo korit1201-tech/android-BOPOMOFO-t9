@@ -50,6 +50,7 @@ import com.bopomofo.t9ime.engine.SnippetManager
 import com.bopomofo.t9ime.engine.ZhuyinT9Engine
 import com.bopomofo.t9ime.theme.AppTheme
 import com.bopomofo.t9ime.theme.ThemeManager
+import com.bopomofo.t9ime.ui.KeyLabelHelper
 import com.bopomofo.t9ime.ui.SymbolPanelController
 import com.bopomofo.t9ime.ui.SwipeKeyButton
 
@@ -952,6 +953,11 @@ class ZhuyinInputMethodService : InputMethodService() {
             triggerHapticFeedback()
             performEnterAction()
         }
+        btnFullEnter.setOnLongClickListener {
+            triggerHapticFeedback(HapticType.MODE_SWITCH)
+            performSearchAction()
+            true
+        }
         btnFullBackspace = root.findViewById(R.id.btn_full_backspace)
         btnFullBackspace.setOnTouchListener { v, event ->
             when (event.action) {
@@ -1492,14 +1498,19 @@ class ZhuyinInputMethodService : InputMethodService() {
         } else {
             val enterWeight = 1.5f
             val btnQwertyEnter = Button(this).apply {
-                text = "↵"
+                tag = "enter"
                 textSize = 15f
                 isAllCaps = false
                 includeFontPadding = false
+                transformationMethod = null
+                setLineSpacing(0f, 0.9f)
                 minHeight = 0
                 setPadding(0, 0, 0, 0)
                 setTextColor(ContextCompat.getColor(context, R.color.kb_text_primary))
                 setBackgroundResource(R.drawable.bg_key_action)
+                val colors = ThemeManager.getThemeColors(this@ZhuyinInputMethodService, ThemeManager.getCurrentTheme(this@ZhuyinInputMethodService))
+                text = KeyLabelHelper.formatEnterLabel(this@ZhuyinInputMethodService, colors, isLandscape = true, iconDp = 11f)
+                contentDescription = "換行，長按搜尋"
                 val params = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, enterWeight).apply {
                     setMargins(1, 1, 1, 1)
                 }
@@ -1507,6 +1518,11 @@ class ZhuyinInputMethodService : InputMethodService() {
                 setOnClickListener {
                     triggerHapticFeedback()
                     performEnterAction()
+                }
+                setOnLongClickListener {
+                    triggerHapticFeedback(HapticType.MODE_SWITCH)
+                    performSearchAction()
+                    true
                 }
             }
             row3?.addView(btnQwertyEnter)
@@ -2022,6 +2038,7 @@ class ZhuyinInputMethodService : InputMethodService() {
             override fun onCommitProcessedText(text: String) = commitProcessedText(text)
             override fun onSafeCommitText(text: String) { safeCommitText(text) }
             override fun onPerformEnter() = performEnterAction()
+            override fun onPerformSearch() = performSearchAction()
             override fun onSendDpadKey(keyCode: Int) = sendDpadKey(keyCode)
             override fun onPerformContextMenuAction(actionId: Int) {
                 currentInputConnection?.performContextMenuAction(actionId)
@@ -2061,7 +2078,7 @@ class ZhuyinInputMethodService : InputMethodService() {
         btnVoiceCancel?.setOnClickListener {
             triggerHapticFeedback(HapticType.KEY_PRESS)
             voiceInputController?.cancel()
-            btnSymbolDrawer.text = "✛"
+            applyDrawerIdleLabel()
             layoutVoiceIndicator?.visibility = View.GONE
         }
 
@@ -2082,7 +2099,7 @@ class ZhuyinInputMethodService : InputMethodService() {
                             layoutVoiceIndicator?.visibility = View.VISIBLE
                             tvVoiceText?.text = promptText
                         } else {
-                            btnSymbolDrawer.text = "✛"
+                            applyDrawerIdleLabel()
                             layoutVoiceIndicator?.visibility = View.GONE
                         }
                     }
@@ -2115,7 +2132,7 @@ class ZhuyinInputMethodService : InputMethodService() {
                     mainHandler.post {
                         com.bopomofo.t9ime.voice.VoiceLogger.i("語音辨識成功上屏: $text")
                         triggerHapticFeedback(HapticType.KEY_PRESS)
-                        btnSymbolDrawer.text = "✛"
+                        applyDrawerIdleLabel()
                         layoutVoiceIndicator?.visibility = View.GONE
                         // 直接上屏
                         currentInputConnection?.commitText(text, 1)
@@ -2124,7 +2141,7 @@ class ZhuyinInputMethodService : InputMethodService() {
 
                 override fun onVoiceError(errorMsg: String) {
                     mainHandler.post {
-                        btnSymbolDrawer.text = "✛"
+                        applyDrawerIdleLabel()
                         tvVoiceText?.text = "$errorMsg (點擊複製Log)"
                         // 延長停留時間至 5 秒，方便使用者點擊複製 Log
                         mainHandler.postDelayed({
@@ -2209,6 +2226,16 @@ class ZhuyinInputMethodService : InputMethodService() {
                     performEnterAction()
                 }
                 else -> commitSymbol("@")
+            }
+        }
+        btnSymAt.setOnLongClickListener {
+            when (currentMode) {
+                KeyboardMode.ZHUYIN, KeyboardMode.HANDWRITING, KeyboardMode.NUMBER_SYM -> {
+                    triggerHapticFeedback(HapticType.MODE_SWITCH)
+                    performSearchAction()
+                    true
+                }
+                else -> false
             }
         }
 
@@ -2296,6 +2323,26 @@ class ZhuyinInputMethodService : InputMethodService() {
             }
             sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
         }
+    }
+
+    /**
+     * Enter 長按：啟動搜尋（聊天框等多行輸入框按 Enter 只會換行，沒有辦法觸發搜尋/前往）。
+     * 先把組字中的內容上屏，再依序嘗試：欄位自己指定的動作（搜尋、前往、送出…）→ 搜尋動作 → 搜尋鍵。
+     */
+    private fun performSearchAction() {
+        if (currentMode == KeyboardMode.ZHUYIN_FULL && fullZhuyinBuffer.isNotEmpty() || engine.hasComposing()) {
+            performEnterAction()   // 先確認組字，不換行
+        }
+        engine.learnBarrier()
+        ignoreRevokeBackspaces = 0
+        lastCommittedWord = null
+        val ic = currentInputConnection ?: return
+        val imeAction = (currentInputEditorInfo?.imeOptions ?: 0) and android.view.inputmethod.EditorInfo.IME_MASK_ACTION
+        val fieldAction = imeAction != android.view.inputmethod.EditorInfo.IME_ACTION_NONE &&
+            imeAction != android.view.inputmethod.EditorInfo.IME_ACTION_UNSPECIFIED
+        if (fieldAction && ic.performEditorAction(imeAction)) return
+        if (ic.performEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH)) return
+        sendDownUpKeyEvents(KeyEvent.KEYCODE_SEARCH)
     }
 
     private fun isTraditionalMode(): Boolean {
@@ -2529,35 +2576,18 @@ class ZhuyinInputMethodService : InputMethodService() {
     }
 
     private fun formatMode123Label(mainText: String): CharSequence {
-        val isLand = isPhoneLandscapeMode()
-        if (isLand) {
-            // 橫向模式下使用單行標籤，避免因上下換行而裁切文字
-            val fullText = "$mainText⚙"
-            val spannable = SpannableString(fullText)
-            val primaryColor = ContextCompat.getColor(this, R.color.kb_text_primary)
-            val secondaryColor = ContextCompat.getColor(this, R.color.kb_text_secondary)
-            spannable.setSpan(StyleSpan(Typeface.BOLD), 0, mainText.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            spannable.setSpan(ForegroundColorSpan(primaryColor), 0, mainText.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            spannable.setSpan(RelativeSizeSpan(0.70f), mainText.length, fullText.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            spannable.setSpan(ForegroundColorSpan(secondaryColor), mainText.length, fullText.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            return spannable
-        }
-        val fullText = "$mainText\n⚙"
-        val spannable = SpannableString(fullText)
-        val split = mainText.length
-        val primaryColor = ContextCompat.getColor(this, R.color.kb_text_primary)
-        val secondaryColor = ContextCompat.getColor(this, R.color.kb_text_secondary)
+        val colors = ThemeManager.getThemeColors(this, ThemeManager.getCurrentTheme(this))
+        return KeyLabelHelper.formatMainWithIconHint(this, colors, mainText, R.drawable.ic_gear_hint, isPhoneLandscapeMode(), mainScale = 0.88f)
+    }
 
-        val mainSize = 0.88f
-        val iconSize = 0.55f
-
-        spannable.setSpan(RelativeSizeSpan(mainSize), 0, split, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        spannable.setSpan(StyleSpan(Typeface.BOLD), 0, split, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        spannable.setSpan(ForegroundColorSpan(primaryColor), 0, split, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-
-        spannable.setSpan(RelativeSizeSpan(iconSize), split + 1, fullText.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        spannable.setSpan(ForegroundColorSpan(secondaryColor), split + 1, fullText.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        return spannable
+    /** ✛ 鍵閒置時的標籤：主符號 + 灰色麥克風（長按啟動語音輸入），樣式同 Enter／123 */
+    private fun applyDrawerIdleLabel() {
+        val colors = ThemeManager.getThemeColors(this, ThemeManager.getCurrentTheme(this))
+        btnSymbolDrawer.transformationMethod = null
+        btnSymbolDrawer.includeFontPadding = false
+        btnSymbolDrawer.setLineSpacing(0f, 0.9f)
+        btnSymbolDrawer.text = KeyLabelHelper.formatMainWithIconHint(this, colors, "✛", R.drawable.ic_mic_hint, isPhoneLandscapeMode())
+        btnSymbolDrawer.contentDescription = "符號，長按語音輸入"
     }
 
     private fun formatSpaceChineseSubModeLabel(
@@ -2689,7 +2719,7 @@ class ZhuyinInputMethodService : InputMethodService() {
             val showFullEnter = currentMode == KeyboardMode.ZHUYIN_FULL || (!isLand && currentMode == KeyboardMode.ENGLISH_QWERTY)
             btnFullEnter.visibility = if (showFullEnter) View.VISIBLE else View.GONE
             if (showFullEnter) {
-                btnFullEnter.text = "↵"
+                applyEnterKeyLabel(btnFullEnter, isLand)
             }
         }
         val defaultBtnTextSize = if (isLand) 13.5f else 16f
@@ -2715,7 +2745,7 @@ class ZhuyinInputMethodService : InputMethodService() {
                 if (::layoutHandwriting.isInitialized) layoutHandwriting.visibility = View.GONE
 
                 btnMode123.text = formatMode123Label("123")
-                btnLangToggle.text = if (isSimplified) "全鍵·簡" else "全鍵·繁"
+                applyLangToggleLabel("全鍵", isLand)
                 btnSpaceSwipe.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, if (isLand) 13f else 15f)
                 btnSpaceSwipe.text = formatSpaceChineseSubModeLabel("中文", isCompact = false)
                 btnQwertyToggle.visibility = View.GONE
@@ -2730,7 +2760,7 @@ class ZhuyinInputMethodService : InputMethodService() {
 
                 update12KeyLabelsZhuyin()
                 if (::btnSymAt.isInitialized) {
-                    btnSymAt.text = "↵"
+                    applyEnterKeyLabel(btnSymAt, isLand)
                     btnSymAt.visibility = View.VISIBLE
                 }
                 btnClear?.text = "清空"
@@ -2746,7 +2776,7 @@ class ZhuyinInputMethodService : InputMethodService() {
                 val isGboardStyle = (layoutStyle == PreferencesRepository.STYLE_GBOARD)
 
                 btnMode123.text = formatMode123Label("?123")
-                btnLangToggle.text = if (isSimplified) "9鍵·簡" else "9鍵·繁"
+                applyLangToggleLabel("9鍵", isLand)
                 btnSpaceSwipe.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, if (isLand) 12f else 14f)
                 btnSpaceSwipe.text = formatSpaceChineseSubModeLabel("注音", isCompact = true)
                 btnQwertyToggle.visibility = View.GONE
@@ -2767,7 +2797,7 @@ class ZhuyinInputMethodService : InputMethodService() {
                 }
                 if (::btnFullEnter.isInitialized) {
                     btnFullEnter.visibility = View.VISIBLE
-                    btnFullEnter.text = "↵"
+                    applyEnterKeyLabel(btnFullEnter, isLand)
                 }
             }
             KeyboardMode.NUMBER_SYM -> {
@@ -2778,7 +2808,7 @@ class ZhuyinInputMethodService : InputMethodService() {
 
                 val chineseLabel = if (lastChineseMode == KeyboardMode.ZHUYIN_FULL) "全鍵" else "注音"
                 btnMode123.text = formatMode123Label(chineseLabel)
-                btnLangToggle.text = "英文"
+                applyLangToggleLabel("英文", isLand)
                 btnSpaceSwipe.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, if (isLand) 13f else 15f)
                 val spaceText = "空格"
                 val spaceSpannable = SpannableString(spaceText).apply {
@@ -2799,7 +2829,7 @@ class ZhuyinInputMethodService : InputMethodService() {
 
                 update12KeyLabelsNumbers()
                 if (::btnSymAt.isInitialized) {
-                    btnSymAt.text = "↵"
+                    applyEnterKeyLabel(btnSymAt, isLand)
                     btnSymAt.visibility = View.VISIBLE
                 }
                 btnClear?.text = "@"
@@ -2830,6 +2860,7 @@ class ZhuyinInputMethodService : InputMethodService() {
                 updateQwertyKeysText()
                 if (::btnSymAt.isInitialized) {
                     btnSymAt.text = "@"
+                    btnSymAt.contentDescription = "@"
                     btnSymAt.visibility = View.VISIBLE
                 }
                 btnClear?.text = "清空"
@@ -2866,7 +2897,7 @@ class ZhuyinInputMethodService : InputMethodService() {
                 btnSpaceSwipe.text = formatSpaceChineseSubModeLabel("手寫", isCompact = false)
                 btnQwertyToggle.visibility = View.GONE
                 if (::btnSymAt.isInitialized) {
-                    btnSymAt.text = "↵"
+                    applyEnterKeyLabel(btnSymAt, isLand)
                     btnSymAt.visibility = View.VISIBLE
                 }
                 btnClear?.text = "清空"
@@ -2875,6 +2906,21 @@ class ZhuyinInputMethodService : InputMethodService() {
         updateSymbolsDisplay()
         updateBottomBarOrder()
         applyFloatingLayout()
+    }
+
+    private fun applyEnterKeyLabel(btn: Button, isLand: Boolean) {
+        val colors = ThemeManager.getThemeColors(this, ThemeManager.getCurrentTheme(this))
+        btn.transformationMethod = null
+        btn.includeFontPadding = false
+        btn.setLineSpacing(0f, 0.9f)
+        btn.text = KeyLabelHelper.formatEnterLabel(this, colors, isLandscape = isLand, iconDp = if (isLand) 11f else 12f)
+        btn.contentDescription = "換行，長按搜尋"
+    }
+
+    private fun applyLangToggleLabel(tapAction: String, isLand: Boolean) {
+        val colors = ThemeManager.getThemeColors(this, ThemeManager.getCurrentTheme(this))
+        btnLangToggle.text = KeyLabelHelper.formatLangToggleLabel(tapAction, isSimplified, colors, isLandscape = isLand)
+        btnLangToggle.contentDescription = "切換為$tapAction，長按切換繁簡（目前${if (isSimplified) "簡體" else "繁體"}）"
     }
 
     private fun updateBottomBarOrder() {

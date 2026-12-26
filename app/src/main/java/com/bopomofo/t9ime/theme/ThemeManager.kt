@@ -48,6 +48,7 @@ object ThemeManager {
         R.id.btn_mode_123,
         R.id.btn_qwerty_toggle,
         R.id.btn_lang_toggle,
+        R.id.btn_full_enter,
         R.id.btn_sym_at,
         R.id.btn_sym_1,
         R.id.btn_sym_2,
@@ -243,8 +244,9 @@ object ThemeManager {
                 val isAction = isZhuyinCombo ||
                         view.id in ACTION_KEY_IDS ||
                         view.tag == "shift" ||
+                        view.tag == "enter" ||
                         view.text == "⌫" ||
-                        view.text == "↵" ||
+                        view.text?.toString()?.startsWith("↵") == true ||
                         (view.parent as? View)?.id == R.id.qwerty_row_symbols
                 val bg = if (isAction) colors.actionKeyBg else colors.keyBg
                 view.background = createKeyDrawable(bg, colors.keyPressed, colors.stroke, radiusPx)

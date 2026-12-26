@@ -19,6 +19,7 @@ import com.bopomofo.t9ime.ZhuyinInputMethodService.SymbolTab
 import com.bopomofo.t9ime.engine.ClipboardHistoryManager
 import com.bopomofo.t9ime.engine.EmojiKaomojiManager
 import com.bopomofo.t9ime.engine.SnippetManager
+import com.bopomofo.t9ime.theme.ThemeManager
 
 /**
  * 符號/方向鍵/剪貼簿/顏文字/短語面板控制器
@@ -33,6 +34,7 @@ class SymbolPanelController(
         fun onCommitProcessedText(text: String)
         fun onSafeCommitText(text: String)
         fun onPerformEnter()
+        fun onPerformSearch()
         fun onSendDpadKey(keyCode: Int)
         fun onPerformContextMenuAction(actionId: Int)
         fun onTriggerHaptic(type: HapticType = HapticType.KEY_PRESS)
@@ -416,13 +418,23 @@ class SymbolPanelController(
             setOnClickListener { callback.onTriggerHaptic(); callback.onSendDpadKey(KeyEvent.KEYCODE_DPAD_LEFT) }
         }
         val btnEnter = Button(context).apply {
-            text = "↵"
+            tag = "enter"
+            isAllCaps = false
+            includeFontPadding = false
+            transformationMethod = null
+            setLineSpacing(0f, 0.9f)
             textSize = 18f
-            setTextColor(ContextCompat.getColor(context, R.color.kb_text_primary))
+            val conf = context.resources.configuration
+            val isLand = conf.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE && conf.screenHeightDp < 500
+            val colors = ThemeManager.getThemeColors(context, ThemeManager.getCurrentTheme(context))
+            text = KeyLabelHelper.formatEnterLabel(context, colors, isLandscape = isLand, iconDp = if (isLand) 11f else 12f)
+            contentDescription = "換行，長按搜尋"
+            setTextColor(colors.textPrimary)
             setBackgroundResource(R.drawable.bg_key_action)
             val p = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply { setMargins(2, 2, 2, 2) }
             layoutParams = p
             setOnClickListener { callback.onTriggerHaptic(); callback.onPerformEnter() }
+            setOnLongClickListener { callback.onTriggerHaptic(HapticType.MODE_SWITCH); callback.onPerformSearch(); true }
         }
         val btnRight = Button(context).apply {
             text = "▶"
