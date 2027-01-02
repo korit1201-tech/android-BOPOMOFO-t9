@@ -11,8 +11,8 @@ android {
         applicationId = "com.bopomofo.t9ime"
         minSdk = 24
         targetSdk = 34
-        versionCode = 153
-        versionName = "2.16.2"
+        versionCode = 154
+        versionName = "2.16.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -59,6 +59,7 @@ dependencies {
     implementation("com.google.mlkit:digital-ink-recognition:18.1.0")
 
     testImplementation(libs.junit)
+    testImplementation("org.json:json:20231013")   // 單元測試用的真 JSON 實作（android.jar 內的是空殼）
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
 }

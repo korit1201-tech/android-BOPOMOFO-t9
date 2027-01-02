@@ -65,7 +65,8 @@ class TrieNode {
         return child
     }
 
-    fun putExactEntry(entry: DictEntry) {
+    /** 放入詞條（同一個詞只保留權重較高的）；回傳是否真的放入 */
+    fun putExactEntry(entry: DictEntry): Boolean {
         var map = exactMap
         if (map == null) {
             map = LinkedHashMap(2)
@@ -75,7 +76,17 @@ class TrieNode {
         if (existing == null || entry.weight > existing.weight) {
             map[entry.word] = entry
             topEntriesCache = null
+            return true
         }
+        return false
+    }
+
+    /** 復原一次 [putExactEntry]：這個詞目前若仍是 [entry]，就換回 [previous]（沒有則移除） */
+    fun undoExactEntry(entry: DictEntry, previous: DictEntry?) {
+        val map = exactMap ?: return
+        if (map[entry.word] !== entry) return
+        if (previous == null) map.remove(entry.word) else map[entry.word] = previous
+        topEntriesCache = null
     }
 
     /**
@@ -108,15 +119,24 @@ class TrieDictionary {
         const val PREFIX_PER_NODE_LIMIT = 6
     }
 
-    fun insert(entry: DictEntry) {
+    /** 一次插入實際動到的節點，供日後移出（使用者刪除自建詞） */
+    class Placement(val node: TrieNode, val entry: DictEntry, val previous: DictEntry?)
+
+    /** 把 [insert] 記錄下來的位置全部復原 */
+    fun remove(placements: List<Placement>) {
+        for (p in placements.asReversed()) p.node.undoExactEntry(p.entry, p.previous)
+    }
+
+    /** @param placed 有給的話，記下實際放入的位置，之後可用 [remove] 移出 */
+    fun insert(entry: DictEntry, placed: MutableList<Placement>? = null) {
         val seqNoTone = KeyMapping.getSequence(entry.zhuyin, ignoreTones = true)
         if (seqNoTone.isNotEmpty()) {
-            insertSequence(seqNoTone, entry)
+            insertSequence(seqNoTone, entry, placed)
         }
 
         val seqWithTone = KeyMapping.getSequence(entry.zhuyin, ignoreTones = false)
         if (seqWithTone.isNotEmpty() && seqWithTone != seqNoTone) {
-            insertSequence(seqWithTone, entry)
+            insertSequence(seqWithTone, entry, placed)
         }
 
         // 僅對常用詞彙（詞長 <= 3 且 weight >= 60）進行跨鍵位容錯索引（避免 18 萬詞全面展開造成記憶體爆炸與 OOM）
@@ -130,18 +150,19 @@ class TrieDictionary {
                         (entry.weight * 0.35).toInt(),
                         isTolerant = true
                     )
-                    insertSequence(altSeq, adjustedEntry)
+                    insertSequence(altSeq, adjustedEntry, placed)
                 }
             }
         }
     }
 
-    private fun insertSequence(seq: List<Int>, entry: DictEntry) {
+    private fun insertSequence(seq: List<Int>, entry: DictEntry, placed: MutableList<Placement>?) {
         var curr = root
         for (k in seq) {
             curr = curr.getOrCreateChild(k)
         }
-        curr.putExactEntry(entry)
+        val previous = curr.exactEntries[entry.word]
+        if (curr.putExactEntry(entry)) placed?.add(Placement(curr, entry, previous))
     }
 
     /**

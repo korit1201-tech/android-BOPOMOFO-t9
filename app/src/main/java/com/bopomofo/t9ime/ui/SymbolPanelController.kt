@@ -203,7 +203,7 @@ class SymbolPanelController(
             }
             val hintTv = TextView(context).apply {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                text = "保留最近 10 則紀錄（長按可刪除）"
+                text = "保留最近 10 則、${ClipboardHistoryManager.RETENTION_DAYS} 天內（長按可刪除）"
                 textSize = 12f
                 setTextColor(ContextCompat.getColor(context, R.color.kb_text_secondary))
             }

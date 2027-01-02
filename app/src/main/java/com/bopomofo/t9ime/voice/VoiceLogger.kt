@@ -6,6 +6,7 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import android.widget.Toast
+import com.bopomofo.t9ime.util.debugLog
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.LinkedList
@@ -21,12 +22,12 @@ object VoiceLogger {
 
     fun d(msg: String) {
         record("DEBUG", msg)
-        Log.d(TAG, msg)
+        debugLog(TAG) { msg }
     }
 
     fun i(msg: String) {
         record("INFO", msg)
-        Log.i(TAG, msg)
+        debugLog(TAG) { msg }   // 可能含辨識出的文字，正式版不寫 logcat
     }
 
     fun w(msg: String, tr: Throwable? = null) {

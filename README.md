@@ -5,10 +5,10 @@
 [![Latest Release](https://img.shields.io/github/v/release/korit1201-tech/android-BOPOMOFO-t9?color=blue&label=Latest%20Release)](https://github.com/korit1201-tech/android-BOPOMOFO-t9/releases)
 [![Platform](https://img.shields.io/badge/Platform-Android%208.0%2B-green.svg)](https://github.com/korit1201-tech/android-BOPOMOFO-t9/releases)
 [![License](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
-[![Download APK](https://img.shields.io/badge/Download-APK%20(v2.15.1)-2563eb.svg)](https://github.com/korit1201-tech/android-BOPOMOFO-t9/releases)
+[![Download APK](https://img.shields.io/badge/Download-APK%20(v2.16.3)-2563eb.svg)](https://github.com/korit1201-tech/android-BOPOMOFO-t9/releases)
 
 **專為繁體中文設計的極速、直覺、純本地離線九鍵/全鍵注音輸入法**  
-[📦 GitHub Releases 下載 APK (最新 v2.15.1 Build 149，修正「姐」這類字排很後面：補單字與漏掉的詞權重、學習補差距與上限改進)](https://github.com/korit1201-tech/android-BOPOMOFO-t9/releases) ｜ [📜 更新日誌](CHANGELOG.md)
+[📦 GitHub Releases 下載 APK (最新 v2.16.3 Build 154，修正組字中按標點會丟字、長句候選消失、全鍵盤學習接錯，並加強個人資料保護)](https://github.com/korit1201-tech/android-BOPOMOFO-t9/releases) ｜ [📜 更新日誌](CHANGELOG.md)
 
 </div>
 
@@ -166,6 +166,7 @@
 
 ### 📋 14. 智慧剪貼簿歷史管理
 - **保留最近 10 筆實用歷史**：自動維護最近 10 筆複製內容，自動去重並以時間倒序排列，輕觸一鍵貼上，不會無止盡佔用記憶體。
+- **7 天自動清除**：複製超過 7 天的內容自動移除（從舊版升級時，既有內容從升級後起算）；來源標記為敏感的內容（例如密碼管理器）不會存入。
 
 ---
 

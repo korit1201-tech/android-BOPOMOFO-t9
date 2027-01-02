@@ -9,7 +9,6 @@ import android.inputmethodservice.InputMethodService
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
@@ -42,12 +41,14 @@ import android.content.res.Configuration
 import androidx.core.content.ContextCompat
 import com.bopomofo.t9ime.engine.ChineseConverter
 import com.bopomofo.t9ime.engine.ClipboardHistoryManager
+import com.bopomofo.t9ime.engine.ComposingCommit
 import com.bopomofo.t9ime.data.PreferencesRepository
 import com.bopomofo.t9ime.engine.DictEntry
 import com.bopomofo.t9ime.engine.EmojiKaomojiManager
 import com.bopomofo.t9ime.engine.KeyNeighbors
 import com.bopomofo.t9ime.engine.SnippetManager
 import com.bopomofo.t9ime.engine.ZhuyinT9Engine
+import com.bopomofo.t9ime.util.debugLog
 import com.bopomofo.t9ime.theme.AppTheme
 import com.bopomofo.t9ime.theme.ThemeManager
 import com.bopomofo.t9ime.ui.KeyLabelHelper
@@ -2013,7 +2014,7 @@ class ZhuyinInputMethodService : InputMethodService() {
         fullZhuyinBuffer.append(ch)
         updateComposingPreviewFull()
 
-        val candidates = engine.searchFullZhuyin(fullZhuyinBuffer.toString(), lastCommittedWord)
+        val candidates = engine.searchFullZhuyin(fullZhuyinBuffer.toString())
         refreshUI(candidates)
     }
 
@@ -2034,7 +2035,10 @@ class ZhuyinInputMethodService : InputMethodService() {
 
     private fun setupSymbolPanel(root: View) {
         symbolPanelController = SymbolPanelController(this, object : SymbolPanelController.Callback {
-            override fun onCommitText(text: String) = commitTextDirectly(text)
+            override fun onCommitText(text: String) {
+                flushComposing()   // 組字中從符號面板選符號：先送出組字，不可被符號蓋掉
+                commitTextDirectly(text)
+            }
             override fun onCommitProcessedText(text: String) = commitProcessedText(text)
             override fun onSafeCommitText(text: String) { safeCommitText(text) }
             override fun onPerformEnter() = performEnterAction()
@@ -2285,18 +2289,7 @@ class ZhuyinInputMethodService : InputMethodService() {
      * - 若無組字狀態，則送出正常的換行 (KEYCODE_ENTER) 事件。
      */
     private fun performEnterAction() {
-        if (currentMode == KeyboardMode.ZHUYIN_FULL && fullZhuyinBuffer.isNotEmpty()) {
-            val topEntry = engine.searchFullZhuyin(fullZhuyinBuffer.toString()).firstOrNull()
-            val word = topEntry?.word ?: fullZhuyinBuffer.toString()
-            commitProcessedWordWithUserDict(word, topEntry?.zhuyin ?: "", learn = topEntry != null, explicitPick = false)
-            return
-        }
-        if (engine.hasComposing()) {
-            val topEntry = engine.getCandidates().firstOrNull()
-            val topWord = customComposingWord ?: topEntry?.word ?: engine.getTopComposingWord()
-            val topZhuyin = if (customComposingWord == null) (topEntry?.zhuyin ?: "") else ""
-            commitProcessedWordWithUserDict(topWord, topZhuyin, explicitPick = false)
-        } else {
+        if (!commitTopCandidate()) {
             // 換行或送出：之後的退格刪的不再是前面的詞，也不該把上一則訊息的最後一詞接到下一則
             engine.learnBarrier()
             ignoreRevokeBackspaces = 0
@@ -2330,9 +2323,7 @@ class ZhuyinInputMethodService : InputMethodService() {
      * 先把組字中的內容上屏，再依序嘗試：欄位自己指定的動作（搜尋、前往、送出…）→ 搜尋動作 → 搜尋鍵。
      */
     private fun performSearchAction() {
-        if (currentMode == KeyboardMode.ZHUYIN_FULL && fullZhuyinBuffer.isNotEmpty() || engine.hasComposing()) {
-            performEnterAction()   // 先確認組字，不換行
-        }
+        flushComposing()   // 先確認組字，不換行
         engine.learnBarrier()
         ignoreRevokeBackspaces = 0
         lastCommittedWord = null
@@ -2497,16 +2488,7 @@ class ZhuyinInputMethodService : InputMethodService() {
 
         btnSpaceSwipe.onTapListener = {
             triggerHapticFeedback()
-            if (currentMode == KeyboardMode.ZHUYIN_FULL && fullZhuyinBuffer.isNotEmpty()) {
-                val topEntry = engine.searchFullZhuyin(fullZhuyinBuffer.toString()).firstOrNull()
-                val topWord = topEntry?.word ?: fullZhuyinBuffer.toString()
-                commitProcessedWordWithUserDict(topWord, topEntry?.zhuyin ?: "", learn = topEntry != null, explicitPick = false)
-            } else if (engine.hasComposing()) {
-                val topEntry = engine.getCandidates().firstOrNull()
-                val topWord = customComposingWord ?: topEntry?.word ?: engine.getTopComposingWord()
-                val topZhuyin = if (customComposingWord == null) (topEntry?.zhuyin ?: "") else ""
-                commitProcessedWordWithUserDict(topWord, topZhuyin, explicitPick = false)
-            } else {
+            if (!commitTopCandidate()) {
                 commitTextDirectly(" ")
                 lastCommittedWord = null
             }
@@ -3282,11 +3264,41 @@ class ZhuyinInputMethodService : InputMethodService() {
         clearCandidateBar()
     }
 
-    private fun commitSymbol(text: String) {
-        if (engine.hasComposing()) {
-            engine.clear()
-            currentInputConnection?.finishComposingText()
+    private fun isComposing(): Boolean =
+        (currentMode == KeyboardMode.ZHUYIN_FULL && fullZhuyinBuffer.isNotEmpty()) || engine.hasComposing()
+
+    /** 九鍵目前要送出的首選（含逐字替換過的詞、只涵蓋前幾鍵的部分上屏） */
+    private fun topT9Commit() = ComposingCommit.topForT9(
+        engine.getCandidates(), customComposingWord, engine.getKeyOnlyPreview(), engine.cleanKeyCount()
+    )
+
+    /**
+     * 空白、Enter、標點共用：送出首選（接受預設）。沒有組字時什麼都不做，回傳 false。
+     * 全鍵盤的上下文沿用最後一次按鍵時的那個（engine.currentContextWord），所以送出的就是畫面上的第一名。
+     */
+    private fun commitTopCandidate(): Boolean {
+        if (!isComposing()) return false
+        val top = if (currentMode == KeyboardMode.ZHUYIN_FULL && fullZhuyinBuffer.isNotEmpty()) {
+            ComposingCommit.topForFull(engine.searchFullZhuyin(fullZhuyinBuffer.toString()).firstOrNull(), fullZhuyinBuffer.toString())
+        } else {
+            topT9Commit()
         }
+        if (top.partial != null) commitPartialWord(top.partial)
+        else commitProcessedWordWithUserDict(top.word, top.zhuyin, learn = top.learn, explicitPick = false)
+        return true
+    }
+
+    /** 把組字中的內容全部送出（首選），之後才能接標點或執行搜尋 */
+    private fun flushComposing() {
+        if (composingSentence.isNotEmpty() || (isHardwareKeyboardConnected && fullZhuyinBuffer.isNotEmpty())) handlePhysicalEnter()
+        ComposingCommit.flush({ isComposing() }, { commitTopCandidate() })
+    }
+
+    private fun commitSymbol(text: String) {
+        flushComposing()
+        // 之後的退格刪的是標點，不可回滾前一個詞的學習
+        engine.learnBarrier()
+        ignoreRevokeBackspaces = 0
         customComposingWord = null
         replacedCharsMap.clear()
         isHomophoneSelectionMode = false
@@ -4137,10 +4149,10 @@ class ZhuyinInputMethodService : InputMethodService() {
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         candidateTouchGen = candidateRenderGen
-                        Log.d("BopomofoIME_Touch", "cand down idx=$shownIndex word=$shownWord at=%.0f,%.0fpx size=%dx%dpx sinceRender=%dms".format(ev.x, ev.y, v.width, v.height, SystemClock.uptimeMillis() - candidateRenderUptime))
+                        debugLog("BopomofoIME_Touch") { "cand down idx=$shownIndex word=$shownWord at=%.0f,%.0fpx size=%dx%dpx sinceRender=%dms".format(ev.x, ev.y, v.width, v.height, SystemClock.uptimeMillis() - candidateRenderUptime) }
                     }
-                    MotionEvent.ACTION_UP -> Log.d("BopomofoIME_Touch", "cand up idx=$shownIndex word=$shownWord held=${ev.eventTime - ev.downTime}ms rerendered=${candidateRenderGen != candidateTouchGen}")
-                    MotionEvent.ACTION_CANCEL -> Log.d("BopomofoIME_Touch", "cand cancel idx=$shownIndex word=$shownWord rerendered=${candidateRenderGen != candidateTouchGen}")
+                    MotionEvent.ACTION_UP -> debugLog("BopomofoIME_Touch") { "cand up idx=$shownIndex word=$shownWord held=${ev.eventTime - ev.downTime}ms rerendered=${candidateRenderGen != candidateTouchGen}" }
+                    MotionEvent.ACTION_CANCEL -> debugLog("BopomofoIME_Touch") { "cand cancel idx=$shownIndex word=$shownWord rerendered=${candidateRenderGen != candidateTouchGen}" }
                 }
                 false
             }
@@ -4567,16 +4579,16 @@ class ZhuyinInputMethodService : InputMethodService() {
     private fun selectCandidate(entry: DictEntry) {
         if (entry.word.startsWith("【")) return
         // 九鍵「部分上屏」候選：只涵蓋前幾個按鍵，先上屏此詞，其餘按鍵繼續組字
-        if (entry.consumedKeys > 0 &&
-            currentMode == KeyboardMode.ZHUYIN &&
-            customComposingWord == null &&
-            !isHomophoneSelectionMode &&
-            entry.consumedKeys < engine.cleanKeyCount()
-        ) {
-            commitPartialWord(entry)
-            return
+        val picksCustomWord = customComposingWord != null && (entry.word == engine.getTopComposingWord() || entry.word == customComposingWord)
+        if (currentMode == KeyboardMode.ZHUYIN && !isHomophoneSelectionMode) {
+            val partial = if (picksCustomWord) topT9Commit().partial
+                else entry.takeIf { ComposingCommit.isPartial(it, engine.cleanKeyCount()) }
+            if (partial != null) {
+                commitPartialWord(partial)
+                return
+            }
         }
-        val wordToCommit = if (customComposingWord != null && (entry.word == engine.getTopComposingWord() || entry.word == customComposingWord)) {
+        val wordToCommit = if (picksCustomWord) {
             customComposingWord!!
         } else {
             entry.word
@@ -4589,21 +4601,16 @@ class ZhuyinInputMethodService : InputMethodService() {
 
     /** 接受預設時，排在後面的同長度候選（前 4 個），供引擎把它們累積的正向分數打折 */
     private fun acceptCompetitors(word: String): List<DictEntry> =
-        engine.getCandidates().filter { it.word != word && it.word.length == word.length }.take(4)
+        ComposingCommit.competitors(currentCandidateList, word)
 
     /**
      * 選的是第一名＝接受預設，回傳 null；選了第一名以外的候選才是「偏離預設的明確選擇」，
-     * 回傳被跳過的前面幾名（供負向學習）。候選列裡找不到的詞（自建詞等）算明確選擇、沒有被跳過的。
+     * 回傳被跳過的前面幾名（供負向學習）。以畫面上實際的候選列為準：全鍵盤與實體鍵盤的候選不在 engine.getCandidates() 裡。
      */
-    private fun skippedCandidates(entry: DictEntry): List<DictEntry>? {
-        val c = engine.getCandidates()
-        val i = c.indexOfFirst { it.word == entry.word }
-        return when {
-            i == 0 -> null
-            i < 0 -> emptyList()
-            else -> c.subList(0, i).toList()
-        }
-    }
+    private fun skippedCandidates(entry: DictEntry): List<DictEntry>? = ComposingCommit.skippedBefore(
+        currentCandidateList, entry, customComposingWord,
+        composing = engine.hasComposing() || fullZhuyinBuffer.isNotEmpty() || composingSentence.isNotEmpty()
+    )
 
     /**
      * 九鍵「部分上屏」：確認第一個詞並上屏，剩下的按鍵留在輸入序列繼續組字。
@@ -4617,6 +4624,7 @@ class ZhuyinInputMethodService : InputMethodService() {
             val skipped = skippedCandidates(entry)
             if (skipped != null) engine.learnPick(word, entry.zhuyin, skipped, entry.weight)
             else engine.acceptWord(word, entry.zhuyin.ifBlank { null }, acceptCompetitors(word))
+            for ((_, pair) in replacedCharsMap) engine.learnWord(pair.first, pair.second)
             val prev = freshContextWord()
             if (prev != null && prev != word && prev.length in 1..8 && word.length in 1..8) {
                 engine.learnBigram(prev, word, if (skipped != null) 500 else 250)
@@ -4628,6 +4636,9 @@ class ZhuyinInputMethodService : InputMethodService() {
 
         val remaining = engine.consumePrefixKeys(entry.consumedKeys)
 
+        customComposingWord = null
+        isHomophoneSelectionMode = false
+        homophoneCharIndex = -1
         replacedCharsMap.clear()
         lastComposingStart = -1
         lastComposingEnd = -1
@@ -4890,7 +4901,7 @@ class ZhuyinInputMethodService : InputMethodService() {
             }
             updateCandidateBar(candidates)
         } else if (fullZhuyinBuffer.isNotEmpty()) {
-            val tailCandidates = engine.searchFullZhuyin(fullZhuyinBuffer.toString(), lastCommittedWord)
+            val tailCandidates = engine.searchFullZhuyin(fullZhuyinBuffer.toString())
             if (composingSyllables.isNotEmpty()) {
                 val allSyllables = composingSyllables + listOf(fullZhuyinBuffer.toString())
                 val combinedCandidates = mutableListOf<DictEntry>()

@@ -55,7 +55,7 @@ class KeyboardTouchLayout @JvmOverloads constructor(
         val w = rect?.width() ?: 0
         val h = rect?.height() ?: 0
         val edge = minOf(lx, w - lx, ly, h - ly) / d
-        android.util.Log.d("BopomofoIME_Touch", "$tag ${keyName(key)} at=%.1f,%.1fdp edge=%.1fdp key=%.0fx%.0fdp p=%.2f s=%.2f".format(lx / d, ly / d, edge, w / d, h / d, pressure, size))
+        com.bopomofo.t9ime.util.debugLog("BopomofoIME_Touch") { "$tag ${keyName(key)} at=%.1f,%.1fdp edge=%.1fdp key=%.0fx%.0fdp p=%.2f s=%.2f".format(lx / d, ly / d, edge, w / d, h / d, pressure, size) }
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
@@ -181,7 +181,7 @@ class KeyboardTouchLayout @JvmOverloads constructor(
                 if (key != null) {
                     val (ux, uy) = movedLocal(pid, event, idx, 0f, 0f)
                     val a = anchors[pid]
-                    android.util.Log.d("BopomofoIME_Touch", "up ${keyName(key)} held=${event.eventTime - event.downTime}ms move=${if (a != null) "%.1f,%.1fdp".format((ux - a.localX) / resources.displayMetrics.density, (uy - a.localY) / resources.displayMetrics.density) else "?"}")
+                    com.bopomofo.t9ime.util.debugLog("BopomofoIME_Touch") { "up ${keyName(key)} held=${event.eventTime - event.downTime}ms move=${if (a != null) "%.1f,%.1fdp".format((ux - a.localX) / resources.displayMetrics.density, (uy - a.localY) / resources.displayMetrics.density) else "?"}" }
                 }
                 anchors.remove(pid)
                 key?.fingerUp()

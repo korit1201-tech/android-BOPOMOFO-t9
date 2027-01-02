@@ -106,4 +106,64 @@ class ClipboardHistoryManagerTest {
         ClipboardHistoryManager.clearAll(mockContext)
         assertTrue(ClipboardHistoryManager.getHistory().isEmpty())
     }
+
+    // ── 保留期限與敏感內容 ──
+
+    private val day = 86_400_000L
+
+    /** 模擬 App 重新啟動：清掉記憶體狀態，重新從偏好設定載入 */
+    private fun restart() {
+        val o = ClipboardHistoryManager
+        for (name in listOf("historyList", "copiedAt")) {
+            val f = o.javaClass.getDeclaredField(name).apply { isAccessible = true }
+            when (val v = f.get(o)) { is MutableList<*> -> v.clear(); is MutableMap<*, *> -> v.clear() }
+        }
+        o.javaClass.getDeclaredField("isInitialized").apply { isAccessible = true }.setBoolean(o, false)
+        o.init(mockContext)
+    }
+
+    @org.junit.After
+    fun restoreClock() { ClipboardHistoryManager.clock = { System.currentTimeMillis() } }
+
+    @Test
+    fun oldHistoryStartsCountingFromUpgrade() {
+        var now = 2_000_000_000_000L
+        ClipboardHistoryManager.clock = { now }
+        memoryPrefs.clear()
+        memoryPrefs["clipboard_history"] = "[\"舊一\",\"舊二\"]"   // 2.16.2 的格式，沒有時間
+        restart()
+        assertEquals(listOf("舊一", "舊二"), ClipboardHistoryManager.getHistory())
+        now += 6 * day
+        restart()
+        assertEquals("升級後未滿期限不可消失", 2, ClipboardHistoryManager.getHistory().size)
+        ClipboardHistoryManager.addClip(mockContext, "新")
+        now += 2 * day
+        assertEquals(listOf("新"), ClipboardHistoryManager.getHistory())
+        ClipboardHistoryManager.purgeExpired(mockContext)
+        assertFalse("過期內容也要從儲存移除", memoryPrefs.values.any { "舊一" in it })
+        restart()
+        assertEquals(listOf("新"), ClipboardHistoryManager.getHistory())
+    }
+
+    @Test
+    fun expiredSystemClipIsNotPickedUpAgain() {
+        val now = 2_000_000_000_000L
+        ClipboardHistoryManager.clock = { now }
+        ClipboardHistoryManager.addClip(mockContext, "八天前複製的", now - 8 * day)
+        assertTrue(ClipboardHistoryManager.getHistory().isEmpty())
+        ClipboardHistoryManager.addClip(mockContext, "昨天複製的", now - day)
+        assertEquals(listOf("昨天複製的"), ClipboardHistoryManager.getHistory())
+    }
+
+    @Test
+    fun resyncingSameClipDoesNotExtendItsLife() {
+        var now = 2_000_000_000_000L
+        val copied = now
+        ClipboardHistoryManager.clock = { now }
+        ClipboardHistoryManager.addClip(mockContext, "A", copied)
+        now += 5 * day
+        ClipboardHistoryManager.addClip(mockContext, "A", copied)   // 每次打開鍵盤都會再同步一次
+        now += 3 * day
+        assertTrue(ClipboardHistoryManager.getHistory().isEmpty())
+    }
 }

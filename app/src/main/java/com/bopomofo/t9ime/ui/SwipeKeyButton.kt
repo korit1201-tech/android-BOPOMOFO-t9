@@ -13,6 +13,7 @@ import android.view.View
 import android.widget.PopupWindow
 import android.widget.TextView
 import com.bopomofo.t9ime.R
+import com.bopomofo.t9ime.util.debugLog
 import kotlin.math.abs
 
 /**
@@ -102,11 +103,11 @@ class SwipeKeyButton @JvmOverloads constructor(
     private fun activateCompass(source: String) {
         if (isCompassActive) return
         if (!isHoldingForCompass || activePointerId == MotionEvent.INVALID_POINTER_ID) {
-            Log.d(TAG, "compass skip($source): holding=$isHoldingForCompass pointer=$activePointerId id=$id")
+            debugLog(TAG) { "compass skip($source): holding=$isHoldingForCompass pointer=$activePointerId id=$id" }
             return
         }
         isCompassActive = true
-        Log.d(TAG, "compass show($source): id=$id w=$width h=$height")
+        debugLog(TAG) { "compass show($source): id=$id w=$width h=$height" }
         showPreviewPopup()
     }
 
@@ -140,7 +141,7 @@ class SwipeKeyButton @JvmOverloads constructor(
     private fun showPreviewPopup() {
         val labels = swipeLabelsProvider?.invoke()
         if (labels == null || labels.isEmpty()) {
-            Log.w(TAG, "popup abort: labels empty id=$id")
+            debugLog(TAG) { "popup abort: labels empty id=$id" }
             return
         }
 
@@ -148,7 +149,7 @@ class SwipeKeyButton @JvmOverloads constructor(
         val popup = previewPopup
         val view = popupView
         if (popup == null || view == null) {
-            Log.w(TAG, "popup abort: popup view not created id=$id")
+            debugLog(TAG) { "popup abort: popup view not created id=$id" }
             return
         }
 
@@ -173,9 +174,9 @@ class SwipeKeyButton @JvmOverloads constructor(
                 view.alpha = 0f
                 popup.showAtLocation(this, Gravity.NO_GRAVITY, xOff, yOff)
                 view.animate().scaleX(1.0f).scaleY(1.0f).alpha(1.0f).setDuration(90).start()
-                Log.d(TAG, "popup shown: id=$id x=$xOff y=$yOff size=$popupSize")
+                debugLog(TAG) { "popup shown: id=$id x=$xOff y=$yOff size=$popupSize" }
             } else {
-                Log.w(TAG, "popup not shown: isShowing=${popup.isShowing} windowToken=${windowToken != null} id=$id")
+                debugLog(TAG) { "popup not shown: isShowing=${popup.isShowing} windowToken=${windowToken != null} id=$id" }
             }
         } catch (e: Exception) {
             Log.e(TAG, "popup show failed id=$id", e)
@@ -281,7 +282,7 @@ class SwipeKeyButton @JvmOverloads constructor(
         compassDueUptimeMs = now + delay
         postDelayed(showPopupRunnable, delay)
         lastTapUptimeMs = now
-        Log.d(TAG, "down: id=$id fast=$allowFastFlick delay=${delay}ms")
+        debugLog(TAG) { "down: id=$id fast=$allowFastFlick delay=${delay}ms" }
     }
 
     /**
@@ -299,7 +300,7 @@ class SwipeKeyButton @JvmOverloads constructor(
                 activateCompass("move")
             } else if (distSq > stillRadiusPx * stillRadiusPx) {
                 // 長按時間未到就移動超過靜止半徑：視為滑移滾動而非長按，取消羅盤預備
-                Log.d(TAG, "compass cancel(moved): id=$id dist=${kotlin.math.sqrt(distSq) / resources.displayMetrics.density}dp")
+                debugLog(TAG) { "compass cancel(moved): id=$id dist=${kotlin.math.sqrt(distSq) / resources.displayMetrics.density}dp" }
                 removeCallbacks(showPopupRunnable)
                 isHoldingForCompass = false
             }

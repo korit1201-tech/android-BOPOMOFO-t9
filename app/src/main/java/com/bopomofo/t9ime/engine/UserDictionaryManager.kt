@@ -1,6 +1,7 @@
 package com.bopomofo.t9ime.engine
 
 import android.content.Context
+import com.bopomofo.t9ime.util.SafeFiles
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.*
@@ -114,6 +115,12 @@ class UserDictionaryManager private constructor(private val context: Context?) {
             return if (c.isEmpty()) word else "$word\u0001$c"
         }
     }
+
+    /** 這次啟動時詞庫檔有讀不懂的內容 */
+    private var loadDamaged = false
+    /** 讀不懂的原檔還沒備份成功：在備份好之前不可覆寫它 */
+    private var damagedFileUnprotected = false
+    private val fileLock = Any()
 
     init {
         loadFromFile()
@@ -349,13 +356,14 @@ class UserDictionaryManager private constructor(private val context: Context?) {
     // ───────────── 檔案 ─────────────
 
     private fun loadFromFile() {
+        val file = dictFile ?: return
+        if (!file.exists()) return
+        var badRecords = 0
         try {
-            val file = dictFile ?: return
-            if (!file.exists()) return
             val jsonArray = JSONArray(file.readText(Charsets.UTF_8))
             synchronized(memoryDict) {
                 memoryDict.clear(); byWord.clear()
-                for (i in 0 until jsonArray.length()) {
+                for (i in 0 until jsonArray.length()) try {
                     val obj = jsonArray.getJSONObject(i)
                     val word = obj.getString("word")
                     val zhuyin = obj.optString("zhuyin", "")
@@ -369,17 +377,33 @@ class UserDictionaryManager private constructor(private val context: Context?) {
                         t0 = if (v2) obj.optLong("t0", lastUsed) else lastUsed,
                         custom = v2 && (obj.optInt("f", 0) and FLAG_CUSTOM) != 0
                     )
+                    // picks 是真正的選用次數；count 是給舊版看的（以正向分數取整），只有舊檔沒有 picks 時才用它
+                    if (v2) e.count = maxOf(0, obj.optInt("picks", count))
                     indexAdd(e)
+                } catch (_: Exception) {
+                    badRecords++   // 單筆壞掉只略過那一筆，其餘照常載入
                 }
             }
         } catch (e: Exception) {
-            android.util.Log.e("BopomofoIME", "載入個人詞庫失敗", e)
+            android.util.Log.e("BopomofoIME", "載入個人詞庫失敗：${e.javaClass.simpleName}")
+            loadDamaged = true
         }
+        if (badRecords > 0) loadDamaged = true
+        // 之後的存檔會覆寫這個檔案，先把原檔留一份
+        if (loadDamaged) damagedFileUnprotected = !SafeFiles.backupDamaged(file)
     }
 
     private fun saveToFile() {
+        synchronized(fileLock) { saveLocked() }
+    }
+
+    private fun saveLocked() {
         try {
             val file = dictFile ?: return
+            if (damagedFileUnprotected) {
+                if (!SafeFiles.backupDamaged(file)) return
+                damagedFileUnprotected = false
+            }
             val jsonArray = JSONArray()
             synchronized(memoryDict) {
                 for (e in memoryDict.values) {
@@ -399,9 +423,7 @@ class UserDictionaryManager private constructor(private val context: Context?) {
                 }
             }
             // 先寫暫存檔再改名，避免寫到一半被中斷毀掉整份學習紀錄
-            val tmp = File(file.parentFile, file.name + ".tmp")
-            tmp.writeText(jsonArray.toString(), Charsets.UTF_8)
-            if (!tmp.renameTo(file)) file.writeText(jsonArray.toString(), Charsets.UTF_8)
+            SafeFiles.writeAtomic(file, jsonArray.toString())
         } catch (e: Exception) {
             android.util.Log.e("BopomofoIME", "儲存個人詞庫失敗", e)
         }
@@ -427,7 +449,7 @@ class UserDictionaryManager private constructor(private val context: Context?) {
             if (file != null && file.exists() && memoryDict.isNotEmpty()) {
                 file.copyTo(File(dir, "bopomofo_user_dict.json.bak_v2"), overwrite = true)
                 needsLegacyMigration = true
-            } else {
+            } else if (!loadDamaged) {
                 File(dir, SCHEMA_MARKER).writeText("3")
             }
         } catch (e: Exception) {

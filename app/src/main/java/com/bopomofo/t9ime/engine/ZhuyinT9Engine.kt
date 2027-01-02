@@ -3,6 +3,8 @@ package com.bopomofo.t9ime.engine
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import com.bopomofo.t9ime.util.SafeFiles
+import com.bopomofo.t9ime.util.debugLog
 import java.io.BufferedReader
 import java.io.InputStreamReader
 
@@ -65,6 +67,22 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
      */
     @Volatile
     private var fullZhuyinWordMap = mutableMapOf<String, MutableList<DictEntry>>()
+
+    /** 詞庫原本沒有、由個人詞庫補進索引的詞：記下動過哪些地方，使用者刪除時才能同步移出 */
+    private class UserIndexed(
+        val entry: DictEntry,
+        val cleanZhuyin: String,
+        val placements: MutableList<TrieDictionary.Placement>,
+        val addedCharReading: Boolean,
+        var initials: String? = null,
+        var replacedInitials: List<DictEntry> = emptyList()
+    )
+
+    /** 鍵為「詞＋去聲調讀音」，與目前的 [trie]、[fullZhuyinWordMap] 等索引成對替換 */
+    @Volatile
+    private var userIndexed = HashMap<String, UserIndexed>()
+
+    private fun userIndexKey(word: String, cleanZhuyin: String) = "$word\u0001$cleanZhuyin"
 
     // Bigram 語境關聯索引：prevWord -> (nextWord -> weight)（手寫詞對與使用者打字時學到的，整數權重）
     private val bigramMap = HashMap<String, MutableMap<String, Int>>()
@@ -200,8 +218,10 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
         private const val T9_BEAM = 4
         /** 斷詞時單一詞條權重上限，避免個人學習詞（5000 萬級權重）讓成本趨近 0 而綁架斷詞 */
         private const val T9_DP_WEIGHT_CAP = 600_000
-        /** 超過此鍵數不做整句斷詞（效能保護：上限 16 鍵涵蓋 6~8 字常用短句，杜絕 DP 運算超時） */
-        private const val T9_MAX_DP_KEYS = 16
+        /** 超過此鍵數不做整句斷詞（效能保護），改成只對前 [T9_MAX_DP_KEYS] 鍵提供部分上屏候選 */
+        internal const val T9_MAX_DP_KEYS = 30
+        /** 鄰鍵糾錯的運算量遠大於一般斷詞，維持原本的鍵數上限 */
+        private const val SLIP_MAX_KEYS = 16
         /** 左側組合：先放幾個詞庫衍生的組合，再放音節切分組合 */
         private const val T9_WORD_COMBOS_FIRST = 5
         /** 左側組合：音節切分組合的數量 */
@@ -212,12 +232,16 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
         private const val T9_PARTIAL_INSERT_AT = 4
     }
 
+    /** 詞對檔讀不懂且還沒有備份：不可覆寫 */
+    private var bigramFileUnprotected = false
+
     init {
         synchronized(liveEngines) { liveEngines.add(this) }
         initDefaultBigrams()
-        loadUserDictionaryEntries(trie, charZhuyinMap, fullZhuyinWordMap)
+        loadUserDictionaryEntries(trie, charZhuyinMap, fullZhuyinWordMap, userIndexed)
         userDict.onDictionaryChangedListener = {
-            loadUserDictionaryEntries(trie, charZhuyinMap, fullZhuyinWordMap)
+            removeDeletedUserWords()
+            loadUserDictionaryEntries(trie, charZhuyinMap, fullZhuyinWordMap, userIndexed)
             if (currentKeys.isNotEmpty()) {
                 recalculate()
             }
@@ -324,13 +348,18 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
                 }
             }
         } catch (e: Exception) {
-            android.util.Log.e("BopomofoIME", "載入 Bigram 詞頻關聯失敗", e)
+            android.util.Log.e("BopomofoIME", "載入 Bigram 詞頻關聯失敗，保留原檔備份：${e.javaClass.simpleName}")
+            bigramFileUnprotected = getBigramFile()?.let { !SafeFiles.backupDamaged(it) } ?: false
         }
     }
 
     private fun saveBigramToFile() {
         try {
             val file = getBigramFile() ?: return
+            if (bigramFileUnprotected) {
+                if (!SafeFiles.backupDamaged(file)) return
+                bigramFileUnprotected = false
+            }
             val json = org.json.JSONObject()
             synchronized(bigramMap) {
                 for ((prev, nextMap) in bigramMap) {
@@ -341,7 +370,7 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
                     json.put(prev, nextObj)
                 }
             }
-            file.writeText(json.toString(), Charsets.UTF_8)
+            SafeFiles.writeAtomic(file, json.toString())
         } catch (e: Exception) {
             android.util.Log.e("BopomofoIME", "儲存 Bigram 詞頻關聯失敗", e)
         }
@@ -378,10 +407,8 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
 
     private fun nowUptime(): Long = android.os.SystemClock.uptimeMillis()
 
-    /** 真機除錯日誌：每次學習／不學／撤銷都記一行，方便查「為什麼這個詞被排到後面」（單元測試環境靜默略過） */
-    private fun learnLog(msg: String) {
-        try { android.util.Log.d("BopomofoIME_Learn", msg) } catch (_: Throwable) {}
-    }
+    /** 除錯日誌（只有偵錯版）：每次學習／不學／撤銷都記一行，方便查「為什麼這個詞被排到後面」 */
+    private inline fun learnLog(msg: () -> String) = debugLog("BopomofoIME_Learn", msg)
 
     /** 開一個新的上屏群組。[textLen] 是這次上屏的字數。 */
     fun markCommit(textLen: Int) {
@@ -409,7 +436,7 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
         lastLearnedWord = null
         lastLearnedPair = null
         lastRevokedTextLength = g.textLen
-        learnLog("REVOKE 上屏後刪除，回滾 ${g.items.size} 項（字數 ${g.textLen}）")
+        learnLog { "REVOKE 上屏後刪除，回滾 ${g.items.size} 項（字數 ${g.textLen}）" }
         for (item in g.items.asReversed()) when (item) {
             is LearnItem.Pos -> userDict.revoke(item.word, item.zhuyin, item.amount, 0.0, 1)
             is LearnItem.Neg -> userDict.revoke(item.word, item.zhuyin, 0.0, item.amount, 0)
@@ -508,7 +535,8 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
             val newInitialToCharMap = mutableMapOf<Char, MutableList<DictEntry>>()
             loadDictionaryInternal(newTrie, newNextWordMap, newCharZhuyinMap, newInitialMap, newSoundToCharMap, newFullZhuyinWordMap, newInitialToCharMap)
             if (closed) return@Thread
-            loadUserDictionaryEntries(newTrie, newCharZhuyinMap, newFullZhuyinWordMap)
+            val newUserIndexed = HashMap<String, UserIndexed>()
+            loadUserDictionaryEntries(newTrie, newCharZhuyinMap, newFullZhuyinWordMap, newUserIndexed)
             val newBigramModel = loadBigramModelFromStorage()
 
             val elapsed = android.os.SystemClock.elapsedRealtime() - startTime
@@ -524,6 +552,8 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
                 soundToCharMap = newSoundToCharMap
                 fullZhuyinWordMap = newFullZhuyinWordMap
                 initialToCharMap = newInitialToCharMap
+                userIndexed = newUserIndexed
+                removeDeletedUserWords()   // 背景載入期間可能有詞被刪除
                 isDictionaryLoaded = true
                 if (currentKeys.isNotEmpty()) {
                     recalculate()
@@ -549,7 +579,9 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
         file.inputStream().use { stream ->
             loadDictionaryInternal(newTrie, newNextWordMap, newCharZhuyinMap, newInitialMap, newSoundToCharMap, newFullZhuyinWordMap, newInitialToCharMap, stream)
         }
-        loadUserDictionaryEntries(newTrie, newCharZhuyinMap, newFullZhuyinWordMap)
+        val newUserIndexed = HashMap<String, UserIndexed>()
+        loadUserDictionaryEntries(newTrie, newCharZhuyinMap, newFullZhuyinWordMap, newUserIndexed)
+        userIndexed = newUserIndexed
         trie = newTrie
         nextWordMap = newNextWordMap
         charZhuyinMap = newCharZhuyinMap
@@ -563,26 +595,70 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
     private fun loadUserDictionaryEntries(
         targetTrie: TrieDictionary,
         targetCharZhuyinMap: MutableMap<Char, MutableList<String>>,
-        targetFullZhuyinWordMap: MutableMap<String, MutableList<DictEntry>>? = null
+        targetFullZhuyinWordMap: MutableMap<String, MutableList<DictEntry>>,
+        targetUserIndexed: MutableMap<String, UserIndexed>
     ) {
         // 舊版學習資料依「詞庫有沒有這個詞」整體降級（只在升級後第一次載入時做一次）
         userDict.migrateLegacy { w, zy -> dictionaryHas(targetFullZhuyinWordMap, w, zy) }
         val userEntries = userDict.getAllEntries()
         for (u in userEntries) {
             if (u.zhuyin.isEmpty()) continue
-            val clean = u.zhuyin.filter { it !in "ˇˋˊ˙ " }
             // 詞庫本來就有的詞：不動 trie 權重，個人加分在排序時以倍率計算（見 UserDictionaryManager.applyBoost）
-            if (targetFullZhuyinWordMap?.get(clean)?.any { it.word == u.word } == true) continue
             // 詞庫沒有的（自建詞等）：以一般常用詞的權重插入，之後同樣靠倍率加分
-            val entry = DictEntry(u.word, u.zhuyin, USER_NEW_WORD_WEIGHT)
-            targetTrie.insert(entry)
-            if (targetFullZhuyinWordMap != null) {
-                targetFullZhuyinWordMap.getOrPut(clean) { ArrayList(2) }.add(entry)
+            indexUserWord(u.word, u.zhuyin, targetTrie, targetCharZhuyinMap, targetFullZhuyinWordMap, targetUserIndexed)
+        }
+    }
+
+    /** 詞庫沒有這個（詞, 讀音）時才補進索引，並記下動過的地方；已經有就回傳 null。 */
+    private fun indexUserWord(
+        word: String,
+        zy: String,
+        targetTrie: TrieDictionary,
+        targetCharZhuyinMap: MutableMap<Char, MutableList<String>>,
+        targetFullZhuyinWordMap: MutableMap<String, MutableList<DictEntry>>,
+        targetUserIndexed: MutableMap<String, UserIndexed>
+    ): UserIndexed? {
+        val clean = zy.filter { it !in "ˇˋˊ˙ˉ " }
+        if (targetFullZhuyinWordMap[clean]?.any { it.word == word } == true) return null
+        val entry = DictEntry(word, zy, USER_NEW_WORD_WEIGHT)
+        val placements = ArrayList<TrieDictionary.Placement>(2)
+        targetTrie.insert(entry, placements)
+        targetFullZhuyinWordMap.getOrPut(clean) { ArrayList(2) }.add(entry)
+        var addedReading = false
+        if (word.length == 1) {
+            val list = targetCharZhuyinMap.getOrPut(word[0]) { ArrayList(2) }
+            if (!list.contains(zy)) { list.add(zy); addedReading = true }   // 加在最後，不改多音字的預設讀音
+        }
+        return UserIndexed(entry, clean, placements, addedReading).also { targetUserIndexed[userIndexKey(word, clean)] = it }
+    }
+
+    /** 個人詞庫裡已經沒有的詞（使用者刪除、清空、重設學習），從索引移出；詞庫本來就有的詞不受影響。 */
+    private fun removeDeletedUserWords() {
+        if (userIndexed.isEmpty()) return
+        val alive = HashSet<String>()
+        for (u in userDict.getAllEntries()) alive.add(userIndexKey(u.word, u.zhuyin.filter { it !in "ˇˋˊ˙ˉ " }))
+        val gone = userIndexed.filterKeys { it !in alive }
+        for ((key, x) in gone) {
+            userIndexed.remove(key)
+            trie.remove(x.placements)
+            fullZhuyinWordMap[x.cleanZhuyin]?.let { list ->
+                list.removeAll { it === x.entry }
+                if (list.isEmpty()) fullZhuyinWordMap.remove(x.cleanZhuyin)
             }
-            if (u.word.length == 1) {
-                val list = targetCharZhuyinMap.getOrPut(u.word[0]) { ArrayList(2) }
-                if (!list.contains(u.zhuyin)) list.add(u.zhuyin)   // 加在最後，不改多音字的預設讀音
+            if (x.addedCharReading) charZhuyinMap[x.entry.word[0]]?.let { list ->
+                list.remove(x.entry.zhuyin)
+                if (list.isEmpty()) charZhuyinMap.remove(x.entry.word[0])
             }
+            x.initials?.let { key2 ->
+                initialMap[key2]?.let { list ->
+                    list.removeAll { it === x.entry }
+                    list.addAll(x.replacedInitials)
+                    list.sortByDescending { it.weight }
+                    if (list.isEmpty()) initialMap.remove(key2)
+                }
+            }
+            // 同一個詞的另一個讀音可能因為同鍵位而沒有放進節點，補回去
+            for (other in userIndexed.values) if (other.entry.word == x.entry.word) trie.insert(other.entry, other.placements)
         }
     }
 
@@ -611,6 +687,7 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
             stream
         )
 
+        userIndexed = HashMap()
         trie = newTrie
         nextWordMap = newNextWordMap
         charZhuyinMap = newCharZhuyinMap
@@ -1117,7 +1194,13 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
         var candidateList = ArrayList(rankedList)
 
         // 長句斷詞（4 鍵以上）：整句 n-best 依成本與一般候選合併；另提供「部分上屏」候選（先選第一個詞，其餘按鍵繼續組字）
-        if (phonemeKeyLen in 4..T9_MAX_DP_KEYS) {
+        if (phonemeKeyLen > T9_MAX_DP_KEYS) {
+            // 太長不做整句斷詞，但仍要讓使用者從最前面一個詞一個詞上屏，不可以完全沒有候選
+            val present = candidateList.mapTo(HashSet<String>()) { it.word }
+            for (e in t9PartialCandidates(cleanKeys.subList(0, T9_MAX_DP_KEYS), isTolerantEnabled)) {
+                if (present.add(e.word)) candidateList.add(e)
+            }
+        } else if (phonemeKeyLen >= 4) {
             val exactWords = HashSet<String>(filteredExact.size)
             for (e in filteredExact) exactWords.add(e.word)
             candidateList = t9MergeSentenceCandidates(
@@ -1464,7 +1547,7 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
         if (confirmedSyllables.isNotEmpty() || lockedZhuyinCombo != null || currentToneIndex > 0) return null
         val cleanKeys = currentKeys.filter { it != KeyNeighbors.TONE_KEY }
         val n = cleanKeys.size
-        if (n < SLIP_MIN_KEYS || n > T9_MAX_DP_KEYS) return null
+        if (n < SLIP_MIN_KEYS || n > SLIP_MAX_KEYS) return null
         val includeTolerant = context?.let { com.bopomofo.t9ime.data.PreferencesRepository.isTolerantInputEnabled(it) } ?: false
         val budget = if (level >= 2) 2 else 1
         val hints = if (slipHints.size == n) slipHints.toList() else null
@@ -1524,10 +1607,14 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
 
             val resultList = mutableListOf<DictEntry>()
             resultList.addAll(filtered)
+            // 真詞（還原、手機）已依成本排好，要排在「合成的單字組合」（還＋元）與單字之前：
+            // 合成組合的權重取平均，會被高頻單字拉高，混在一起用權重排序會把低頻真詞擠到很後面。
+            val realWordCount = filtered.size
 
             // 雙軌合成保底：從第一個已確認音節提取單字，並與後續音節/按鍵進行笛卡爾積合成
             val firstSylWords = fullZhuyinWordMap[firstSylClean]
-            val firstSylKeyCount = confirmedKeyCounts.getOrNull(0) ?: KeyMapping.getSequence(firstSylClean, ignoreTones = true).size
+            // 只算注音鍵：consumedKeys 不含聲調鍵（見 consumePrefixKeys），算進去會多吃掉下一個字的第一鍵
+            val firstSylKeyCount = confirmedKeyCounts.getOrNull(0)?.let { n -> currentKeys.take(n).count { it != 11 } } ?: KeyMapping.getSequence(firstSylClean, ignoreTones = true).size
 
             // 1. 若鎖定了兩個音節 (如 ㄅㄤ + ㄨㄛ)，合成雙字詞 (如 幫我)
             if (activeSyllables.size >= 2) {
@@ -1579,7 +1666,8 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
             }
 
             if (resultList.isNotEmpty()) {
-                cachedCandidates = resultList.sortedByDescending { userDict.applyBoost(it.weight, it.word, it.zhuyin) }
+                cachedCandidates = resultList.subList(0, realWordCount).toList() +
+                    resultList.subList(realWordCount, resultList.size).sortedByDescending { userDict.applyBoost(it.weight, it.word, it.zhuyin) }
                 return
             }
 
@@ -1777,23 +1865,16 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
 
     /** 詞庫沒有這個（詞, 讀音）時，補進 trie 與各索引（自建詞等）；詞庫本來就有的不動。 */
     private fun ensureWordIndexed(word: String, zy: String) {
-        val cleanZy = zy.filter { it !in "ˇˋˊ˙ˉ " }
-        val inDict = fullZhuyinWordMap[cleanZy]?.any { it.word == word } == true
-        if (inDict) return
-        val entry = DictEntry(word, zy, USER_NEW_WORD_WEIGHT)
-        trie.insert(entry)
-        fullZhuyinWordMap.getOrPut(cleanZy) { ArrayList(2) }.add(entry)
-        if (word.length == 1) {
-            val list = charZhuyinMap.getOrPut(word[0]) { ArrayList(2) }
-            if (!list.contains(zy)) list.add(zy)   // 加在最後，不改多音字的預設讀音
-        }
+        val indexed = indexUserWord(word, zy, trie, charZhuyinMap, fullZhuyinWordMap, userIndexed) ?: return
         val syllables = if (zy.contains(" ")) zy.split(" ") else SyllableManager.splitIntoSyllables(zy.filter { it !in "ˇˋˊ˙" }, word.length)
         if (syllables != null && syllables.size == word.length) {
             val initials = syllables.mapNotNull { it.firstOrNull() }.joinToString("")
             if (initials.isNotEmpty()) {
                 val list = initialMap.getOrPut(initials) { ArrayList(4) }
+                indexed.initials = initials
+                indexed.replacedInitials = list.filter { it.word == word }
                 list.removeAll { it.word == word }
-                list.add(entry)
+                list.add(indexed.entry)
             }
         }
     }
@@ -1829,7 +1910,7 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
         }
         val added = userDict.recordUsage(word, zy, amount)
         if (added > 0.0) currentGroup().items.add(LearnItem.Pos(word, zy, added))
-        learnLog("PICK $word $zy +$added → u=${"%.2f".format(userDict.boostNat(word, zy))}")
+        learnLog { "PICK $word $zy +$added → u=${"%.2f".format(userDict.boostNat(word, zy))}" }
         lastLearnedWord = word
         ensureWordIndexed(word, zy)
     }
@@ -1847,7 +1928,7 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
             val amt = if (n == 0) 1.0 else 0.3
             userDict.recordNegative(c.word, c.zhuyin, amt)
             currentGroup().items.add(LearnItem.Neg(c.word, c.zhuyin, amt))
-            learnLog("SKIP ${c.word} ${c.zhuyin} −$amt → u=${"%.2f".format(userDict.boostNat(c.word, c.zhuyin))}")
+            learnLog { "SKIP ${c.word} ${c.zhuyin} −$amt → u=${"%.2f".format(userDict.boostNat(c.word, c.zhuyin))}" }
             n++
         }
     }
@@ -1894,7 +1975,7 @@ class ZhuyinT9Engine(rawContext: Context? = null) {
         userDict.acceptUsage(word, zhuyin)
         // 接受了第一名＝排在後面、但學過的對手這次沒被選：把它們累積的正向分數打六折
         for (c in competitors) if (c.word != word) userDict.shrinkPositive(c.word, c.zhuyin, 0.6)
-        learnLog("ACCEPT $word（接受預設，不加次數）")
+        learnLog { "ACCEPT $word（接受預設，不加次數）" }
     }
 
     /** 使用者自建詞：一次到位（正向 4，不隨時間消失）。 */
